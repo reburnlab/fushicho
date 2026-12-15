@@ -19,7 +19,7 @@ import Carbon
 import CoreGraphics
 import Foundation
 
-let VERSION = "0.2.3"
+let VERSION = "0.2.4"
 let CLAUDE_BUNDLE = "com.anthropic.claudefordesktop"
 // FUSHICHO_HOME: run against a copy of the folders below (for testing); normally the user's home.
 let HOME_DIR = ProcessInfo.processInfo.environment["FUSHICHO_HOME"] ?? NSHomeDirectory()
@@ -41,6 +41,10 @@ let RETRY_AFTER: [TimeInterval] = [0, 60, 180, 600]  // wait this long after the
 let TICK: TimeInterval = 30
 let STUCK_AFTER_UPDATE: TimeInterval = 600      // the app quit to update and has not come back for this long
 let RELAUNCHED_FLAG = SUPPORT + "relaunched-after"  // remembers which update quit was already handled
+let CLI_SESSIONS = HOME_DIR + "/.claude/sessions/"  // one <pid>.json per running Claude Code process
+// A bridge that is gone for this long, with nothing in the app log, counts as cut. (FUSHICHO_SILENT_AFTER: for testing.)
+let SILENT_AFTER: TimeInterval = ProcessInfo.processInfo.environment["FUSHICHO_SILENT_AFTER"].flatMap { Double($0) } ?? 120
+let IDLE_REQUIRED_SILENT: TimeInterval = 300    // no relaunch happened, so someone may be mid-work: wait longer
 
 // The log date must not follow the user's calendar (e.g. Japanese era years).
 let stamp: DateFormatter = {
@@ -116,6 +120,7 @@ enum Event {
     case disabling(String, Date)        // switched off for a session (by the user, or by the toggle)
     case archived(String, Date)         // the session was archived: never bring it back
     case connected(Date)                // the bridge came up (belongs to the last session switched on)
+    case failed(Date)                   // the bridge gave up (the claude.ai login expired); /rc cannot fix that
 }
 
 func sessionId(_ line: Substring, after marker: String) -> String? {
@@ -131,7 +136,26 @@ func parse(_ line: Substring) -> Event? {
     if line.contains("Disabling remote control"), let id = sessionId(line, after: "for session local_") { return .disabling(id, d) }
     if line.contains("[info] Archived session local_"), let id = sessionId(line, after: "Archived session local_") { return .archived(id, d) }
     if line.contains("bridge_state: \"connected\"") { return .connected(d) }
+    if line.contains("bridge_state: \"failed\"") { return .failed(d) }
     return nil
+}
+
+/// Looks past the app log. The Claude Code process behind a desktop session keeps ~/.claude/sessions/<pid>.json;
+/// its "bridgeSessionId" holds a value while that session's Remote Control bridge is up and is null while it is
+/// not (checked 2026-12-15 by switching Remote Control off and on). Like the log, this is not a documented interface.
+/// true = bridge up, false = the process is there without a bridge, nil = no live process for the session (no opinion).
+func bridgeUp(_ session: String) -> Bool? {
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: CLI_SESSIONS) else { return nil }
+    var answer: Bool? = nil
+    for n in names where n.hasSuffix(".json") {
+        guard let d = try? Data(contentsOf: URL(fileURLWithPath: CLI_SESSIONS + n)),
+              let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              j["hostSessionId"] as? String == session,
+              let pid = j["pid"] as? Int, pid > 1, kill(pid_t(pid), 0) == 0 else { continue }
+        if let b = j["bridgeSessionId"] as? String, !b.isEmpty { return true }
+        answer = false
+    }
+    return answer
 }
 
 func readTail(_ bytes: UInt64 = 300_000) -> [Substring] {
@@ -153,7 +177,7 @@ func sessionEvent(_ id: String, after: Date) -> String? {
         case .disabling(let s, let d): if s == id && d >= after.addingTimeInterval(-1) { st = "off" }; if s == id { mine = false }
         case .connected(let d): if mine && d >= after.addingTimeInterval(-1) && st != nil { st = "connected" }
         case .start: mine = false
-        case .archived: break
+        case .archived, .failed: break
         }
     }
     return st
@@ -237,6 +261,9 @@ final class Watch {
     private var pending: String? = nil                 // the session whose bridge is coming up
     private(set) var cut: [String] = []                // on before the last relaunch, not back since (newest first)
     private(set) var lastStart: Date? = nil
+    private(set) var cutAt: Date? = nil                // when the current cut happened: the relaunch, or the silent drop
+    private(set) var silent: [String] = []             // cut without a relaunch and without a line in the log
+    private var down: [String: Date] = [:]             // session → since when its process has had no bridge
     private(set) var at: Date? = nil
     private var tries: (start: Date?, count: Int, last: Date?) = (nil, 0, nil)
     private var saidWaiting: Date? = nil
@@ -249,15 +276,36 @@ final class Watch {
             let now = states.filter { $0.value != "off" }.keys.sorted { (changed[$0] ?? .distantPast) > (changed[$1] ?? .distantPast) }
             cut = now + cut.filter { !now.contains($0) }
             for k in states.keys { states[k] = "off" }
-            pending = nil; lastStart = d; at = d
+            pending = nil; lastStart = d; cutAt = d; silent = []; down = [:]; at = d
         case .enabling(let id, let d):
-            states[id] = "on"; changed[id] = d; pending = id; cut.removeAll { $0 == id }; at = d
+            states[id] = "on"; changed[id] = d; pending = id; cut.removeAll { $0 == id }; silent.removeAll { $0 == id }; at = d
         case .disabling(let id, let d):
-            states[id] = "off"; changed[id] = d; cut.removeAll { $0 == id }; if pending == id { pending = nil }; at = d
+            states[id] = "off"; changed[id] = d; cut.removeAll { $0 == id }; silent.removeAll { $0 == id }; if pending == id { pending = nil }; at = d
         case .archived(let id, _):
-            states[id] = nil; changed[id] = nil; cut.removeAll { $0 == id }; if pending == id { pending = nil }
+            states[id] = nil; changed[id] = nil; cut.removeAll { $0 == id }; silent.removeAll { $0 == id }; if pending == id { pending = nil }
         case .connected(let d):
             if let p = pending { states[p] = "connected"; changed[p] = d; at = d }
+        case .failed(let d):
+            // Repeated every half hour while it lasts; note it once.
+            if let p = pending, states[p] != "failed", states[p] != "off" { states[p] = "failed"; changed[p] = d; at = d }
+        }
+    }
+
+    /// A session the log still calls connected, whose process has had no bridge for SILENT_AFTER, is cut:
+    /// the app can drop Remote Control without a relaunch and without writing a line (2026-12-15).
+    /// From here it is handled like a cut by a relaunch.
+    func checkBridges() {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        for id in Array(down.keys) where states[id] != "connected" { down[id] = nil }
+        for (id, st) in states where st == "connected" && !cut.contains(id) {
+            guard now.timeIntervalSince(changed[id] ?? now) >= SILENT_AFTER, bridgeUp(id) == false else { down[id] = nil; continue }
+            guard let since = down[id] else { down[id] = now; continue }
+            guard now.timeIntervalSince(since) >= SILENT_AFTER else { continue }
+            down[id] = nil
+            states[id] = "off"; changed[id] = now; at = now
+            cut.insert(id, at: 0); silent.append(id); cutAt = now
+            log("Remote Control for session \(id.prefix(14))… is gone without an app relaunch and without a line in the app log (no bridge for \(Int(now.timeIntervalSince(since))) s). Treating it as cut.")
         }
     }
 
@@ -282,17 +330,26 @@ final class Watch {
             guard let text = try? String(contentsOfFile: CLAUDE_LOG_DIR + name, encoding: .utf8) else { continue }
             for line in text.split(separator: "\n") { if let e = parse(line) { apply(e) } }
         }
-        cut = []; lastStart = nil                    // only relaunches seen in main.log count
+        cut = []; lastStart = nil; cutAt = nil; silent = []   // only relaunches seen in main.log count
     }
 
     /// Overall state for --status: connected if any session is, else on, else off.
     func summary() -> String {
         let v = Set(states.values)
-        return v.contains("connected") ? "connected" : v.contains("on") ? "on" : states.isEmpty ? "unknown" : "off"
+        return v.contains("connected") ? "connected" : v.contains("on") ? "on" : v.contains("failed") ? "failed" : states.isEmpty ? "unknown" : "off"
     }
 
-    func snapshot() -> (state: String, at: Date?, cut: [String], start: Date?, sessions: [String: String]) {
-        lock.lock(); defer { lock.unlock() }; return (summary(), at, cut, lastStart, states)
+    func snapshot() -> (state: String, at: Date?, cut: [String], start: Date?, sessions: [String: String], silent: [String]) {
+        lock.lock(); defer { lock.unlock() }; return (summary(), at, cut, lastStart, states, silent)
+    }
+
+    /// For --status, which replays the log on the spot and so cannot see what only the agent noticed:
+    /// take over the agent's silent cuts that the log has not answered since and that still have no bridge.
+    func adoptSilent(_ ids: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        for id in ids where states[id] == "connected" && !cut.contains(id) && bridgeUp(id) == false {
+            states[id] = "off"; cut.insert(id, at: 0); silent.append(id)
+        }
     }
 
     /// The most recently switched-on session (for --now when nothing was cut).
@@ -305,7 +362,7 @@ final class Watch {
     /// The sessions to reconnect now (and counts the attempt), or nil when it is not time.
     func toRecover() -> [String]? {
         lock.lock(); defer { lock.unlock() }
-        guard !cut.isEmpty, let start = lastStart else { return nil }
+        guard !cut.isEmpty, let start = cutAt else { return nil }
         if FileManager.default.fileExists(atPath: PAUSED_FLAG) { return nil }
         guard Date().timeIntervalSince(start) >= SETTLE_AFTER_START else { return nil }
         if tries.start != start { tries = (start, 0, nil) }
@@ -316,9 +373,10 @@ final class Watch {
         // recover() wakes it first. A lock that asks for a password is waited out.
         let locked = screenLocked() && !passwordFreeLock()
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-        if locked || idle < IDLE_REQUIRED {
+        let quiet = cut.contains(where: { silent.contains($0) })
+        if locked || idle < (quiet ? IDLE_REQUIRED_SILENT : IDLE_REQUIRED) {
             if saidWaiting != start { saidWaiting = start
-                log("Remote Control was cut by an app relaunch. Waiting: \(locked ? "the screen is locked" : "the Mac is in use").") }
+                log("Remote Control was cut \(quiet ? "without an app relaunch" : "by an app relaunch"). Waiting: \(locked ? "the screen is locked" : "the Mac is in use").") }
             return nil
         }
         tries.count += 1; tries.last = Date()
@@ -329,7 +387,7 @@ final class Watch {
     func giveUp() { lock.lock(); tries.count = MAX_TRIES; lock.unlock() }
 
     /// True when sessions are still cut and no tries are left for this relaunch: the morning relay's turn.
-    func exhausted() -> Bool { lock.lock(); defer { lock.unlock() }; return !cut.isEmpty && tries.start == lastStart && tries.count >= MAX_TRIES }
+    func exhausted() -> Bool { lock.lock(); defer { lock.unlock() }; return !cut.isEmpty && tries.start == cutAt && tries.count >= MAX_TRIES }
 }
 let watch = Watch()
 
@@ -445,7 +503,8 @@ func writeStatus() {
         "version": VERSION, "accessibility": AXIsProcessTrusted(),
         "claude_running": !NSRunningApplication.runningApplications(withBundleIdentifier: CLAUDE_BUNDLE).isEmpty,
         "remote_control": s.state, "since": s.at.map { stamp.string(from: $0) } ?? "",
-        "cut_by_relaunch": !s.cut.isEmpty, "waiting_to_reconnect": s.cut,
+        "cut_by_relaunch": s.cut.contains(where: { !s.silent.contains($0) }), "waiting_to_reconnect": s.cut,
+        "silent_cut": s.silent,          // cut without a relaunch and without a line in the app log
         "sessions": s.sessions, "paused": FileManager.default.fileExists(atPath: PAUSED_FLAG),
         "last_action": lastAction,
         // The sessions the morning relay (dawn) should wake by sending a message. Same as waiting_to_reconnect:
@@ -481,7 +540,7 @@ func runRecover(_ why: String, _ sessions: [String], checkOpened: Bool = true) {
         catch let f as Failure { log("Could not reconnect: \(f.message)"); lastAction = "\(stamp.string(from: Date())) failed: \(f.message)" }
         catch { log("Could not reconnect."); lastAction = "\(stamp.string(from: Date())) failed" }
         watch.refresh()
-        if watch.exhausted() { log("No tries left for this relaunch. Leaving it to the morning relay (dawn).") }
+        if watch.exhausted() { log("No tries left for this cut. Leaving it to the morning relay (dawn).") }
         watch.refresh(); writeStatus()
     }
 }
@@ -518,9 +577,16 @@ func relaunchIfStuck() {
 func tick() {
     relaunchIfStuck()
     watch.refresh()
+    watch.checkBridges()
     if let sessions = watch.toRecover() {
-        let started = watch.snapshot().start.map { stamp.string(from: $0) } ?? "?"
-        runRecover("The Claude app relaunched at \(started) and Remote Control is off for \(sessions.count) session(s). Reconnecting.", sessions)
+        let s = watch.snapshot()
+        if sessions.contains(where: { s.silent.contains($0) }) {
+            // No relaunch: the app is up and showing something, so do not wait for it to "open" the session.
+            runRecover("Remote Control is off for \(sessions.count) session(s) without an app relaunch. Reconnecting.", sessions, checkOpened: false)
+        } else {
+            let started = s.start.map { stamp.string(from: $0) } ?? "?"
+            runRecover("The Claude app relaunched at \(started) and Remote Control is off for \(sessions.count) session(s). Reconnecting.", sessions)
+        }
     }
     writeStatus()
 }
@@ -539,10 +605,11 @@ if args.contains("--status") {
     let w = Watch()
     w.primeFromRotated()
     w.refresh()
+    w.adoptSilent(j["silent_cut"] as? [String] ?? [])
     let s = w.snapshot()
     j["remote_control"] = s.state; j["since"] = s.at.map { stamp.string(from: $0) } ?? ""
-    j["cut_by_relaunch"] = !s.cut.isEmpty; j["waiting_to_reconnect"] = s.cut; j["dawn_needed"] = s.cut
-    j["sessions"] = s.sessions
+    j["cut_by_relaunch"] = s.cut.contains(where: { !s.silent.contains($0) }); j["waiting_to_reconnect"] = s.cut; j["dawn_needed"] = s.cut
+    j["sessions"] = s.sessions; j["silent_cut"] = s.silent
     if let out = try? JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .sortedKeys]) {
         print(String(decoding: out, as: UTF8.self))
     }

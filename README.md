@@ -50,7 +50,14 @@ A small background agent (one Swift file, a login agent) that:
 7. if it did not work, tries again after 1, 3 and 10 minutes (4 tries in all). If its keys reach nothing, it stops
    for that relaunch and records *"Leaving it to the morning relay"*;
 8. if the app quit to install an update and has not come back after 10 minutes, starts it once.
-   It never starts the app after you quit it yourself.
+   It never starts the app after you quit it yourself;
+9. also notices Remote Control that drops **without** a relaunch and without a line in the log. Every 30 seconds
+   it looks at `~/.claude/sessions/<pid>.json`, which the Claude Code process behind each session keeps: while
+   the bridge is up, `bridgeSessionId` holds a value. If the log still says *connected* but that value has been
+   empty for 2 minutes, the session counts as cut (`silent_cut` in `--status`) and is brought back as above, but
+   only after the Mac has been idle for 5 minutes, since nothing relaunched and you may be in the middle of work;
+10. reads `bridge_state: "failed"` (for example when the claude.ai login has expired) and shows the session as
+   *failed*. `/rc` cannot fix that, so it types nothing. Sign in again.
 
 If you switched Remote Control off yourself, or archived the session, fushicho leaves it alone.
 
@@ -151,12 +158,13 @@ The file contains the Mac's name.
 - **It types into your Mac.** That is why it needs the Accessibility permission. When it reconnects, the Claude
   app comes to the front and any unsent draft in that session's input box is cleared. On a Mac that does not ask
   for a password, it also taps Shift to end the screen saver.
-- **It depends on undocumented behaviour**: the wording of the app's log lines, the `claude://code/continue` and
+- **It depends on undocumented behaviour**: the wording of the app's log lines, the `bridgeSessionId` in
+  `~/.claude/sessions/`, the `claude://code/continue` and
   `claude://code/new` links, and the app turning Remote Control back on when a message arrives. None of these is a
   promised interface. An app update can break fushicho at any time; if Remote Control stops coming back, look at
   the logs.
-- **It is local only.** No network listener, no telemetry, nothing is sent anywhere. It reads one log file and
-  writes its own log, a small status file, and (only if you set `share-to`) a copy of that status.
+- **It is local only.** No network listener, no telemetry, nothing is sent anywhere. It reads the app's log and the
+  session files in `~/.claude/sessions/`, and writes its own log, a small status file, and (only if you set `share-to`) a copy of that status.
 - It is a workaround. If the app starts restoring Remote Control by itself after a relaunch, you no longer need
   this — uninstall it.
 - Tested in October 2026 with Claude desktop 2.42304.x to 3.6556.x, on macOS 26.6 and 27.0.1, on four Macs: an
@@ -213,6 +221,12 @@ fushicho は、その「届く何か」を用意します。
 7. うまくいかなければ、1 分・3 分・10 分あけてやり直す（全部で 4 回）。打ったキーが何にも届かなかった時は、その立ち上げ直しではもう打たず、
    「朝の予約に任せる」と記録する
 8. アップデートのために終了したアプリが 10 分たっても戻らない時は、1 回だけ起動する。自分で終了した時は起動しない
+9. 立ち上げ直し **なし** で、ログにも何も出ずに切れた時も拾う。30 秒おきに、やり取りごとの Claude Code が置く
+   `~/.claude/sessions/<pid>.json` を見る。つながっている間は `bridgeSessionId` に値が入っている。ログは「つながっている」のに
+   その値が 2 分続けて空なら、切れたとみなし（`--status` の `silent_cut`）、上と同じ手順で戻す。ただし立ち上げ直しが無かった分、
+   作業中かもしれないので、Mac が 5 分触られていない時だけ
+10. `bridge_state: "failed"`（claude.ai のログイン切れなど）を読んで、そのやり取りを *failed* と出す。`/rc` では直らないので打たない。
+   サインインし直してください
 
 自分でオフにしたやり取りと、アーカイブしたやり取りは戻しません。
 
@@ -279,10 +293,10 @@ fushicho が自分の状態をそのフォルダに `<Mac の名前>.json` と�
 
 - **Mac に文字を打ち込みます。** そのためにアクセシビリティの許可が要ります。つなぎ直すとき、Claude のアプリが前に出て、
   そのやり取りの入力欄の書きかけは消えます。パスワードを求めない Mac では、スクリーンセーバーを終わらせるために Shift も押します
-- **公式に約束されていない動きに頼っています**（ログの書き方、`claude://code/continue` と `claude://code/new` のリンク、
+- **公式に約束されていない動きに頼っています**（ログの書き方、`~/.claude/sessions/` の `bridgeSessionId`、`claude://code/continue` と `claude://code/new` のリンク、
   文が届いた時にアプリがリモートコントロールを戻すこと）。アプリの更新で、いつ動かなくなってもおかしくありません。
   戻らなくなったら、ログを見てください
-- **Mac の中だけで動きます。** 外からの待ち受けも、外への送信もありません。読むのはログ 1 つ。書くのは自分の記録と小さな状態のファイル、
+- **Mac の中だけで動きます。** 外からの待ち受けも、外への送信もありません。読むのはアプリのログと `~/.claude/sessions/` のファイル。書くのは自分の記録と小さな状態のファイル、
   それと（`share-to` を書いた時だけ）その写しです
 - これは回避策です。Claude 本体のアップデートで、立ち上げ直しのあともリモートコントロールが自動で復帰するように
   改善されたら、この道具はもう要りません。そのときは外してください
